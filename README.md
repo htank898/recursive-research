@@ -2,6 +2,8 @@
 
 Writes a README at every level of a folder, so that agents can find their way in it. It starts at the deepest folders and works up. Each README has a summary, directions for where to look, a table of the files, and a map of the folders beneath.
 
+It also sorts the files by topic, whatever folder they are in, and makes a glossary of the terms, names and abbreviations in them. Those pages are in `.context/recursive-research`.
+
 ## Run it
 
 You need Python 3.9 or later and a signed-in [Claude Code](https://code.claude.com/docs). There is nothing else to install.
@@ -40,13 +42,37 @@ With the plugin installed, a folder you have run it on is updated in the backgro
 - It uses the model and the `--download` choice of your last run.
 - If a run fails, the next session start tells you why. It tries again after each reply.
 
+In a project where you have never run it, nothing starts. If dot-context has made copies there, you are told once that they could be described. To have the first run start by itself as well, in the [context-engine](https://github.com/htank898/context-engineering-tools) bundle put `"recursive-research": {"start": true}` in `context-engine.json`. It then runs in every project the setting covers, on your account, so in your home folder that means all of them. It never does so in a synced folder, or with more than 1,000 files or folders.
+
 `--no-auto` turns it off for a folder. The choices are kept in `~/.recursive-research`.
 
 If the guard plugin from [context-engineering-tools](https://github.com/htank898/context-engineering-tools) is installed, its record of changes is used to tell that nothing changed, without opening your files. Without it, this tool looks for itself.
 
+## Topics and glossary
+
+    .context/recursive-research/
+      README.md            the guide to the top folder, with links to the two below
+      topics/index.md      every topic, with its tags
+      topics/leases.md     every file on that topic, whatever folder it is in
+      glossary.md          each term, what it means, and the files that explain it
+
+- While a folder's session describes a file, it also gives it one to five tags, and picks out the terms the file explains. Files are not read a second time for this.
+- One more session groups the tags into topics. A file belongs to each topic that has one of its tags, and ordinary code builds the pages from that. So a new, changed or deleted file is put right without Claude, unless it brings a tag that was not there before.
+- If several files explain a term, a session joins what they say, or keeps two meanings apart. A term that one file explains is taken over as it is.
+- `Resume.docx`, `Resume (2).docx` and `Resume copy.docx` share one line, so that versions do not crowd out the rest. Files with exactly the same text are sent to Claude once.
+- A file that fits no topic is listed at the end of `topics/index.md`. A folder with fewer than five described files gets no topics.
+
+The [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format) has tags, but no page for them, so these are ordinary pages in it, of type `Topic` and `Glossary`, and `topics/index.md` is an index as it describes. dot-context also puts the tags and descriptions in its own pages.
+
+## What it costs
+
+`--plan` says how many sessions a first run starts and about how much they read. As an example, 210 documents of one to two pages in one folder come to about 9 sessions and 250,000 tokens. At the API's price for Haiku 5.5 that is well under a dollar. With a Claude plan it counts toward your usage instead. Later runs read only what changed.
+
+Version 0.6 asks for more about each file than before, so a folder from an earlier version is read again in full once.
+
 ## The copy in .context
 
-The same guide to each folder is also written to `.context/recursive-research`, in the same layout, so an agent can find its way from there alone. Ordinary code makes these copies, without another Claude session. They leave out what people wrote in their own READMEs. Links lead to the Markdown copy of a document where there is one, and to the original otherwise. The pages follow the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format), like the rest of `.context`.
+The same guide to each folder is also written to `.context/recursive-research`, in the same layout, so an agent can find its way from there alone. Ordinary code makes these copies, without another Claude session. They leave out what people wrote in their own READMEs. Links lead to the Markdown copy of a file where there is one, and to the original otherwise. The pages follow the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format), like the rest of `.context`.
 
 In a synced folder, such as one from SharePoint, there is a copy only if dot-context is in use, because that keeps the context folder where nothing uploads it.
 
@@ -59,7 +85,7 @@ This tool reads text. For documents it reads the Markdown copies in a `.context`
 Ordinary code decides the order, builds the tables and links, and checks the results. Claude writes only the descriptions and directions.
 
 1. Folders are grouped by depth. A level starts only when the level below it is finished.
-2. Each folder gets its own headless session with an empty context. It sees that folder's files, and the finished notes of the folders directly beneath, never their files. A folder with a lot in it is split across several sessions.
+2. Each folder gets its own headless session with an empty context. It sees that folder's files, and the finished notes of the folders directly beneath, never their files. A folder with a lot in it is split across several sessions, and then each file's description is kept by itself, so one new file does not mean reading the others again.
 3. The answer must describe every file and may only point at paths that exist. Otherwise it goes back, up to twice. Whatever is still wrong is left out and reported.
 4. Answers are kept in a `.recursive-research` folder at the top. On the next run, only folders whose contents or notes from below changed get a new session. Commit that folder if you share the tree.
 

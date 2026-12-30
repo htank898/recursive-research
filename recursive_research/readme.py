@@ -34,15 +34,18 @@ def combine(own, block):
     return f"{own}{chr(10) * pad}<!-- recursive-research:start pad={pad} -->\n{block}\n{END}\n"
 
 
-def render(folder, answer, notes, paths, page=None):
+def render(folder, answer, notes, paths, page=None, also=()):
     """notes maps each folder beneath to its one-line description, and paths each path beneath to the file it opens.
 
-    With page, this is for the copy at that place in .context, not for the README in the folder itself."""
+    With page, this is for the copy at that place in .context, not for the README in the folder itself. also has names
+    and paths of more pages to point to."""
     def link(path, target=None):
         return f"[{label(path)}]({href(target or paths[path], (page or folder.readme).parent)})"
 
     title = f"# {plain(folder.name)}" if page or not folder.own.strip() else "## Guide to this folder"
     out = [title, "", plain(answer["summary"]), ""]
+    if also:
+        out += ["## Across all folders", "", *(f"- [{name}]({href(target, page.parent)})" for name, target in also), ""]
     if answer["where"]:
         out += ["## Where to look", ""]
         out += [f"- {plain(w['need'])}: {link(w['path'])}" for w in answer["where"]]
@@ -53,7 +56,7 @@ def render(folder, answer, notes, paths, page=None):
         files, groups = group(folder.files)
         for file in files:
             name = link(file.name, file.path)
-            if copy := file.copy if page else file.link:
+            if copy := file.shown if page else file.link:
                 name += f" ({link('Markdown', copy)})"
             text = file.note or plain(said.get(file.name, "")) or "No description."
             out.append(f"| {_cell(name)} | {_cell(text)} | {size(file.path)} |")
@@ -65,14 +68,14 @@ def render(folder, answer, notes, paths, page=None):
         out += [f"{'  ' * (level - 1)}- {link(path)}: {text}" for level, path, text in beneath(folder, notes)]
         out.append("")
     if page:
-        return "\n".join([*_front(folder, answer), *out, f"{COPY} -->", ""])
+        return "\n".join([*front("Folder Guide", folder.name, answer["one_line"]), *out, f"{COPY} -->", ""])
     out.append("_Written by recursive-research. Anything between its two marker lines is replaced on the next run._")
     return "\n".join(out)
 
 
-def _front(folder, answer):
+def front(kind, title, description):
     """What the Open Knowledge Format asks for at the top of a page. A JSON string is valid YAML."""
-    fields = {"type": "Folder Guide", "title": folder.name, "description": answer["one_line"]}
+    fields = {"type": kind, "title": title, "description": description}
     return ["---", *(f"{k}: {json.dumps(' '.join(v.split()), ensure_ascii=False)}" for k, v in fields.items()), "---", ""]
 
 

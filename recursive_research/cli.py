@@ -1,4 +1,4 @@
-"""recursive-research: document a folder tree from the bottom up, one fresh Claude session per folder."""
+"""recursive-research: document a folder tree from the bottom up, one fresh Claude session per folder, and sort it by topic."""
 from __future__ import annotations
 
 import argparse
@@ -6,16 +6,18 @@ import json
 import shutil
 import sys
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import auto, documents, files, readme, synced, tree, writer
+from . import auto, documents, files, readme, synced, topics, tree, writer
 
-FORMAT = 2  # raise it when a change to the prompts should rewrite every README
+FORMAT = 3  # raise it when a change to the prompts should rewrite every README
 START_CHARS, END_CHARS, MAX_HEADINGS = 6000, 1500, 60
 BATCH_CHARS, BATCH_FILES = 120_000, 40
 BELOW_CHARS = 80_000
 MAX_READ = 5_000_000
+MAX_TAGS_SHOWN = 150
 BUSY = 3  # exit code when another run has the folder
 
 
@@ -33,11 +35,13 @@ class Run:
     def __init__(self, root, claude=None, fresh=False, download=False):
         self.root, self.claude, self.check, self.fresh, self.download = root, claude, claude is None, fresh, download
         self.state_path = root / tree.STATE_DIR / "cache.json"
-        self.state = {"folders": {}}
+        self.state = {"folders": {}, "topics": {}, "glossary": {}}
         if self.state_path.is_file():
-            self.state["folders"] = json.loads(files.read(self.state_path))["folders"]
+            self.state |= json.loads(files.read(self.state_path))
         self.answers, self.warnings, self.stale = {}, [], []
         self.pages = tree.pages(root)
+        self.tags = Counter(t for f in self.state["folders"].values() for d in f["answer"]["files"] for t in d.get("tags", []))
+        self.topics = []
         self.lock = threading.Lock()
 
     def go(self, jobs):
@@ -45,7 +49,7 @@ class Run:
         if self.state["folders"] and not (top.files or top.folders):
             raise ValueError(f"{self.root} is empty now. If it is a synced folder, check that it is connected.")
         self.clear_leftovers(top)
-        folders = list(tree.walk(top))
+        folders = self.scanned = list(tree.walk(top))
         # A level starts only when the level below it is finished, so a folder always sees finished notes.
         for depth in range(max(f.depth for f in folders), -1, -1):
             level = [f for f in folders if f.depth == depth]
@@ -62,6 +66,8 @@ class Run:
             self.state["folders"] = {k: v for k, v in self.state["folders"].items() if k in kept}
             self.save()
         self.clear_pages(folders)
+        if self.pages and not self.stale:
+            self.across(folders)
         return folders
 
     def rel(self, path):
@@ -112,15 +118,9 @@ class Run:
                     raise Stale("its README is out of date")
                 files.write(path, text)
                 wrote = True
-            if self.pages:
+            if self.pages and folder.rel:  # the top one comes last, because it points to the topics
                 page = self.page(folder)
-                text = readme.render(folder, answer, notes, _paths(folder, page=self.page), page)
-                if not page.is_file() or files.read(page) != text:
-                    if self.check:
-                        raise Stale("its page in .context is out of date")
-                    page.parent.mkdir(parents=True, exist_ok=True)
-                    files.write(page, text)
-                    wrote = True
+                wrote |= self.write(page, readme.render(folder, answer, notes, _paths(folder, page=self.page), page))
         except Stale as e:
             with self.lock:
                 self.stale.append(f"{shown}: {e}")
@@ -129,35 +129,131 @@ class Run:
             with self.lock:
                 print(f"{'wrote' if wrote else 'unchanged'}  {shown}", flush=True)
 
+    def write(self, page, text):
+        """Write a page in .context. Returns whether that was needed."""
+        if page.is_file() and files.read(page) == text:
+            return False
+        if self.check:
+            raise Stale("its page in .context is out of date")
+        page.parent.mkdir(parents=True, exist_ok=True)
+        files.write(page, text)
+        return True
+
+    def across(self, folders):
+        """The pages that do not belong to one folder: the topics, the glossary and the top page."""
+        entries = self.entries(folders)
+        notes = {f.rel: self.answers[f.rel]["one_line"] for f in folders}
+        try:
+            pages, self.topics = topics.topic_pages(self.pages, self.sort(entries, notes), entries)
+            pages |= topics.glossary_pages(self.pages, self.explain(entries))
+            names = {"Files by topic": self.pages / topics.FOLDER / "index.md", "Glossary": self.pages / f"{topics.GLOSSARY}.md"}
+            top, page = folders[0], self.page(folders[0])
+            also = [(name, path) for name, path in names.items() if path in pages]
+            below = {k: v for k, v in notes.items() if k}
+            pages[page] = readme.render(top, self.answers[""], below, _paths(top, page=self.page), page, also)
+            for path in self.old_pages():
+                if path not in pages:
+                    if self.check:
+                        raise Stale(f"{path.name} is left over")
+                    path.unlink()
+                    files.remove_empty(path.parent, self.pages)
+            for path, text in pages.items():
+                self.write(path, text)
+        except Stale as e:
+            self.stale.append(f"the topics, glossary or top page: {e}")
+            return
+        if not self.check:
+            self.leave_notes(entries, notes, names["Glossary"] in pages)
+
+    def entries(self, folders):
+        found = []
+        for folder in folders:
+            here = {f.name: f for f in folder.files} | {folder.readme.name: None}
+            for said in self.answers[folder.rel]["files"]:
+                file = here[said["name"]]
+                path = file.path if file else folder.readme
+                shown = file.shown if file else tree.shown(self.root, path)
+                found.append(topics.Entry(self.rel(path), shown or path, said["description"], said["tags"], said["terms"]))
+        return found
+
+    def old_pages(self):
+        """The topic and glossary pages of an earlier run."""
+        found = [self.pages / f"{topics.GLOSSARY}.md"]
+        for name in (topics.FOLDER, topics.GLOSSARY):
+            found += sorted((self.pages / name).glob("*.md"))
+        return [p for p in found if p.is_file() and not p.is_symlink() and p.name != "README.md" and readme.COPY in files.read(p)]
+
+    def sort(self, entries, notes):
+        """The topics. Claude is asked again only when there is a tag that was not there before."""
+        if len(entries) < topics.MIN_FILES:
+            return []
+        old = {} if self.fresh else self.state["topics"]
+        if topics.new_tags(old, entries):
+            if self.check:
+                raise Stale("there are new tags to place")
+            self.state["topics"], problems = topics.ask_topics(self.claude, old, entries, notes)
+            self.warnings += [f"topics: {p}" for p in problems]
+            self.save()
+        return self.state["topics"].get("topics", [])
+
+    def explain(self, entries):
+        """The glossary's entries, each with the files it came from. Claude is asked only where explanations differ."""
+        groups = topics.groups(entries)
+        old = {} if self.fresh else self.state["glossary"]
+        keys = [topics.group_key(g, FORMAT) for g in groups]
+        made = {k: [topics.plain_entry(g[0][0])] if len(g) == 1 else old.get(k) for k, g in zip(keys, groups)}
+        asked = [g for k, g in zip(keys, groups) if made[k] is None]
+        if asked and self.check:
+            raise Stale("there are new terms to explain")
+        for batch, answers, problems in topics.merge(self.claude, asked):
+            for group, answer in zip(batch, answers):
+                key = topics.group_key(group, FORMAT)
+                made[key] = self.state["glossary"][key] = answer
+            self.warnings += [f"glossary: {p}" for p in problems]
+            self.save()
+        if not self.check:
+            kept = {k: made[k] for k, g in zip(keys, groups) if len(g) > 1}
+            if kept != self.state["glossary"]:
+                self.state["glossary"] = kept
+                self.save()
+        return [(e, list({w.path: w for n in e["from"] for w in group[n][1]}.values()))
+                for k, group in zip(keys, groups) for e in made[k]]
+
+    def leave_notes(self, entries, notes, glossary):
+        """What dot-context can put in the pages and the frontmatter it writes."""
+        stamps = {self.rel(f.path): f.stamp for folder in self.scanned for f in folder.files}
+        found = {"version": 1, "folders": notes, "glossary": glossary,
+                 "files": {e.path: {"stamp": stamps.get(e.path), "description": e.description, "tags": e.tags} for e in entries},
+                 "topics": [{**t, "path": t["path"].relative_to(self.pages).as_posix()} for t in self.topics]}
+        self.write(self.pages / topics.NOTES, json.dumps(found, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+
     def words(self, folder):
         """Claude's words for one folder, asked for only when what the folder holds has changed."""
         old = {} if self.fresh else self.state["folders"].get(folder.rel, {})
-        new = {"batches": {}}
+        new = {"described": {}}
         asked = False
         paths = _paths(folder)
         listed, groups = readme.group(folder.files)
-        read = [f for f in listed if not f.note]
-        names = [f.name for f in read]
-        batches = _batches(read)
+        read, same = _read(folder, [f for f in listed if not f.note])
+        names = [name for name, _ in read]
         described = []
-        if len(batches) > 1:
-            for batch in batches:
+        if len(_batches(read)) > 1:
+            # Each file's description is kept by itself, so that one new file does not mean describing all of them again.
+            keys = {name: files.digest(f"{FORMAT}\n{text}") for name, text in read}
+            new["described"] = {k: old["described"][k] for k in keys.values() if k in old.get("described", {})}
+            for batch in _batches([(name, text) for name, text in read if keys[name] not in new["described"]]):
+                asked = True
                 prompt = "FILES\n\n" + "\n\n".join(text for _, text in batch)
-                key = files.digest(f"{FORMAT}\n{prompt}")
-                if key not in old.get("batches", {}):
-                    asked = True
-                    answer = self.ask(folder, prompt, writer.FILES, [n for n, _ in batch], paths)
-                    new["batches"][key] = answer["files"]
-                else:
-                    new["batches"][key] = old["batches"][key]
-                described += new["batches"][key]
+                answer = self.ask(folder, prompt, writer.FILES, [n for n, _ in batch], paths)
+                new["described"] |= {keys[f["name"]]: f for f in answer["files"]}
+            described = [new["described"][keys[n]] for n in names if keys[n] in new["described"]]
             shown = "FILES (already described)\n\n" + "\n".join(f"- {d['name']}: {d['description']}" for d in described)
             shown += '\n\nReturn an empty list for "files".'
             names = []
         else:
-            shown = "FILES\n\n" + ("\n\n".join(text for batch in batches for _, text in batch) or "None.")
+            shown = "FILES\n\n" + ("\n\n".join(text for _, text in read) or "None.")
 
-        prompt = _prompt(folder, shown, [f for f in listed if f.note], groups, self.answers)
+        prompt = _prompt(folder, shown, [f for f in listed if f.note], same, groups, self.answers)
         key = files.digest(f"{FORMAT}\n{prompt}")
         if old.get("key") == key:
             answer = old["answer"]
@@ -173,13 +269,21 @@ class Run:
             self.state["folders"][folder.rel] = new
             if asked:
                 self.save()
-        return answer, asked
+        said = {f["name"]: f for f in answer["files"]}
+        copies = [{**said[first], "name": name, "description": f"The same text as {first}. {said[first]['description']}", "terms": []}
+                  for name, first in same.items() if first in said]
+        return {**answer, "files": answer["files"] + copies}, asked
 
     def ask(self, folder, prompt, schema, names, paths):
         if self.check:
             raise Stale("its contents have changed")
+        with self.lock:
+            tags = [t for t, _ in self.tags.most_common(MAX_TAGS_SHOWN)]
+        if tags and names:
+            prompt += "\n\nTAGS IN USE\n\n" + ", ".join(tags)
         answer, problems = writer.ask(self.claude, prompt, schema, names, paths)
         with self.lock:
+            self.tags.update(t for f in answer["files"] for t in f["tags"])
             self.warnings += [f"{folder.rel or '.'}: {p}" for p in problems]
         return answer
 
@@ -192,31 +296,37 @@ def _paths(folder, prefix="", page=None):
     """Every path under folder that Claude may give directions to, and the file it opens.
 
     Files that were not read are only in the tables. page gives a folder's page in .context, for links from there."""
-    found = {prefix + file.name: (file.copy if page else file.link) or file.path for file in folder.files if not file.note}
+    found = {prefix + file.name: (file.shown if page else file.link) or file.path for file in folder.files if not file.note}
     for below in folder.folders:
         path = f"{prefix}{below.name}/"
         found |= {path: page(below) if page else below.readme} | _paths(below, path, page)
     return found
 
 
+def _read(folder, read):
+    """The name and shown text of each file, and which files say the same as another one. Those are not sent again."""
+    out, same, first = [], {}, {}
+    if folder.own.strip():
+        out.append((folder.readme.name, f"=== {folder.readme.name}\n{_shorten(folder.own)}"))
+    texts = {f.name: documents.body(f.copy) if f.copy else files.read_text(f.path, MAX_READ) for f in read}
+    for file in sorted(read, key=lambda f: (len(f.name), f.name)):  # "Report.docx" stands for "Report (2).docx"
+        text = texts[file.name]
+        found = first.setdefault((file.path.suffix.lower(), files.digest(text)), file.name)
+        if found != file.name and text.strip():
+            same[file.name] = found
+    out += [(f.name, f"=== {f.name}\n{_shorten(texts[f.name])}") for f in read if f.name not in same]
+    return out, dict(sorted(same.items()))
+
+
 def _batches(read):
     batches, size = [], 0
-    for file in read:
-        text = f"=== {file.name}\n{_excerpt(file)}"
+    for name, text in read:
         if not batches or size + len(text) > BATCH_CHARS or len(batches[-1]) >= BATCH_FILES:
             batches.append([])
             size = 0
-        batches[-1].append((file.name, text))
+        batches[-1].append((name, text))
         size += len(text)
     return batches
-
-
-def _excerpt(file):
-    if file.copy:
-        text = documents.body(file.copy)
-    else:
-        text = files.read_text(file.path, MAX_READ)
-    return _shorten(text)
 
 
 def _shorten(text):
@@ -229,15 +339,17 @@ def _shorten(text):
     return f"{text[:START_CHARS]}\n{gap}\n{text[-END_CHARS:]}"
 
 
-def _prompt(folder, shown, unread, groups, answers):
+def _prompt(folder, shown, unread, same, groups, answers):
     parts = [f"FOLDER: {folder.name}"]
     if folder.own.strip():
-        parts.append(f"EXISTING README, written by a person\n\n{_shorten(folder.own)}")
+        parts.append(f"A person wrote the {folder.readme.name} here. It is one of the files. Do not contradict it.")
     parts.append(shown)
     if unread or groups:
         lines = [f"- {f.name}: {f.note}" for f in unread] + [f"- {n} {suffix} files" for suffix, n in groups.items()]
         parts.append("OTHER FILES, contents not shown (do not list them under files)\n\n" + "\n".join(lines))
-    paths = [f.name for f in folder.files if not f.note]
+    if same:
+        parts.append("SAME TEXT AS ANOTHER FILE (do not list them under files)\n\n" + "\n".join(f"- {a}: {b}" for a, b in same.items()))
+    paths = [f.name for f in folder.files if not f.note and f.name not in same]
     if folder.folders:
         # With very many folders beneath, drop detail from all of them rather than leave some out.
         for detail in (2, 1, 0):
@@ -267,8 +379,14 @@ def plan(root, download):
     every = [f for folder in folders for f in folder.files]
     secret = [f for f in every if f.kind == "secret"]
     read = sum(not f.note for f in every)
-    print(f"{len(folders)} folders, {max(f.depth for f in folders) + 1} levels deep. Each gets a README. "
-          "A first run starts one Claude session per folder, and more for a folder with a lot in it.")
+    sessions = tokens = 0
+    for folder in folders:
+        batches = _batches(_read(folder, [f for f in readme.group(folder.files)[0] if not f.note])[0])
+        sessions += len(batches) + 1 if len(batches) > 1 else 1
+        tokens += sum(len(text) for batch in batches for _, text in batch) // 4
+    print(f"{len(folders)} folders, {max(f.depth for f in folders) + 1} levels deep. Each gets a README, and .context gets "
+          f"topic pages and a glossary. A first run starts about {sessions + 2} Claude sessions, which read about "
+          f"{tokens + 1500 * sessions:,} tokens. After that, only what changed is read again.")
     print(f"{read} files to read, {len(every) - read} to list by name.")
     cloud = sum(f.cloud and bool(f.note) for f in every)
     if cloud:
