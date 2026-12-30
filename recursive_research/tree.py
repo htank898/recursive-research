@@ -7,7 +7,7 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import documents, files, readme
+from . import documents, files, readme, synced
 
 IGNORE_FILE = ".recursive-researchignore"
 SKIP_DIRS = {"node_modules", "__pycache__", "venv", "env", "site-packages", "target", "dist", "build",
@@ -19,6 +19,7 @@ SECRET_FILES = ["*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore", "*.kd
 NOTES = {"secret": "Looks like it holds secrets, so it was not read.", "binary": "Not a text file. Not read."}
 CLOUD_NOTE = "Only in the cloud, not downloaded to this computer. Not read."
 STATE_DIR = ".recursive-research"
+PAGES_DIR = "recursive-research"  # in .context, where the dot-context plugin leaves it alone
 
 
 @dataclass
@@ -56,6 +57,21 @@ def scan(root, download=False):
 
     Copies and READMEs from an earlier run that no longer belong are listed as the top folder's leftovers."""
     return _scan(root, "", 0, _patterns(root), download, documents.context(root))
+
+
+def pages(root):
+    """Where the copies of the READMEs go: this tool's own part of the .context folder. None if there is no place.
+
+    An app would upload a new .context folder, so in a synced folder there are copies only once dot-context has
+    made its folder, which it keeps outside."""
+    context = documents.context(root)
+    if context:
+        place = context.out / PAGES_DIR / root.relative_to(context.root)
+    elif synced.sync_service(root):
+        return None
+    else:
+        place = root / ".context" / PAGES_DIR
+    return place if os.path.realpath(place) == str(place) else None  # never through a link
 
 
 def _patterns(root):

@@ -1,4 +1,5 @@
 """Lay out a README. The words come from Claude; every name, link and listing comes from the folder itself."""
+import json
 import os
 import re
 from collections import Counter
@@ -6,6 +7,7 @@ from urllib.parse import quote
 
 START = re.compile(r"(\r?\n)*<!-- recursive-research:start pad=(\d) -->")
 END = "<!-- recursive-research:end -->"
+COPY = "<!-- Written by recursive-research, and replaced on the next run."
 MAX_FOLDERS = 150
 MAX_SAME = 20
 
@@ -32,13 +34,15 @@ def combine(own, block):
     return f"{own}{chr(10) * pad}<!-- recursive-research:start pad={pad} -->\n{block}\n{END}\n"
 
 
-def render(folder, answer, notes, paths):
-    """notes maps each folder beneath to its one-line description, and paths each path beneath to the file it opens."""
-    def link(path, target=None):
-        return f"[{label(path)}]({href(target or paths[path], folder.readme.parent)})"
+def render(folder, answer, notes, paths, page=None):
+    """notes maps each folder beneath to its one-line description, and paths each path beneath to the file it opens.
 
-    has_own = bool(folder.own.strip())
-    out = ["## Guide to this folder" if has_own else f"# {plain(folder.name)}", "", plain(answer["summary"]), ""]
+    With page, this is for the copy at that place in .context, not for the README in the folder itself."""
+    def link(path, target=None):
+        return f"[{label(path)}]({href(target or paths[path], (page or folder.readme).parent)})"
+
+    title = f"# {plain(folder.name)}" if page or not folder.own.strip() else "## Guide to this folder"
+    out = [title, "", plain(answer["summary"]), ""]
     if answer["where"]:
         out += ["## Where to look", ""]
         out += [f"- {plain(w['need'])}: {link(w['path'])}" for w in answer["where"]]
@@ -49,8 +53,8 @@ def render(folder, answer, notes, paths):
         files, groups = group(folder.files)
         for file in files:
             name = link(file.name, file.path)
-            if file.link:
-                name += f" ({link('Markdown', file.link)})"
+            if copy := file.copy if page else file.link:
+                name += f" ({link('Markdown', copy)})"
             text = file.note or plain(said.get(file.name, "")) or "No description."
             out.append(f"| {_cell(name)} | {_cell(text)} | {size(file.path)} |")
         for suffix, count in groups.items():
@@ -60,8 +64,16 @@ def render(folder, answer, notes, paths):
         out += ["## Folders beneath", ""]
         out += [f"{'  ' * (level - 1)}- {link(path)}: {text}" for level, path, text in beneath(folder, notes)]
         out.append("")
+    if page:
+        return "\n".join([*_front(folder, answer), *out, f"{COPY} -->", ""])
     out.append("_Written by recursive-research. Anything between its two marker lines is replaced on the next run._")
     return "\n".join(out)
+
+
+def _front(folder, answer):
+    """What the Open Knowledge Format asks for at the top of a page. A JSON string is valid YAML."""
+    fields = {"type": "Folder Guide", "title": folder.name, "description": answer["one_line"]}
+    return ["---", *(f"{k}: {json.dumps(' '.join(v.split()), ensure_ascii=False)}" for k, v in fields.items()), "---", ""]
 
 
 def group(files):

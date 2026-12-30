@@ -9,13 +9,14 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from . import documents, files, readme, synced, tree, writer
+from . import auto, documents, files, readme, synced, tree, writer
 
 FORMAT = 2  # raise it when a change to the prompts should rewrite every README
 START_CHARS, END_CHARS, MAX_HEADINGS = 6000, 1500, 60
 BATCH_CHARS, BATCH_FILES = 120_000, 40
 BELOW_CHARS = 80_000
 MAX_READ = 5_000_000
+BUSY = 3  # exit code when another run has the folder
 
 
 class Stop(Exception):
@@ -36,6 +37,7 @@ class Run:
         if self.state_path.is_file():
             self.state["folders"] = json.loads(files.read(self.state_path))["folders"]
         self.answers, self.warnings, self.stale = {}, [], []
+        self.pages = tree.pages(root)
         self.lock = threading.Lock()
 
     def go(self, jobs):
@@ -59,6 +61,7 @@ class Run:
             kept = {f.rel for f in folders}
             self.state["folders"] = {k: v for k, v in self.state["folders"].items() if k in kept}
             self.save()
+        self.clear_pages(folders)
         return folders
 
     def rel(self, path):
@@ -73,6 +76,23 @@ class Run:
                                      "edited, so it was not removed")
             else:
                 path.unlink()
+
+    def clear_pages(self, folders):
+        """Remove the pages in .context of folders that are gone."""
+        if not self.pages or not self.pages.is_dir():
+            return
+        wanted = {self.page(f) for f in folders}
+        for path in sorted(self.pages.rglob("README.md")):
+            if path in wanted or path.is_symlink() or readme.COPY not in files.read(path):
+                continue
+            if self.check:
+                self.stale.append(f"{path} is left over from a folder that is gone")
+            else:
+                path.unlink()
+                files.remove_empty(path.parent, self.pages)
+
+    def page(self, folder):
+        return self.pages / folder.rel / "README.md"
 
     def document(self, folder):
         shown = folder.rel or "."
@@ -92,6 +112,15 @@ class Run:
                     raise Stale("its README is out of date")
                 files.write(path, text)
                 wrote = True
+            if self.pages:
+                page = self.page(folder)
+                text = readme.render(folder, answer, notes, _paths(folder, page=self.page), page)
+                if not page.is_file() or files.read(page) != text:
+                    if self.check:
+                        raise Stale("its page in .context is out of date")
+                    page.parent.mkdir(parents=True, exist_ok=True)
+                    files.write(page, text)
+                    wrote = True
         except Stale as e:
             with self.lock:
                 self.stale.append(f"{shown}: {e}")
@@ -159,14 +188,14 @@ class Run:
         files.write(self.state_path, json.dumps(self.state, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
 
 
-def _paths(folder, prefix=""):
+def _paths(folder, prefix="", page=None):
     """Every path under folder that Claude may give directions to, and the file it opens.
 
-    Files that were not read are only in the tables."""
-    found = {prefix + file.name: file.link or file.path for file in folder.files if not file.note}
+    Files that were not read are only in the tables. page gives a folder's page in .context, for links from there."""
+    found = {prefix + file.name: (file.copy if page else file.link) or file.path for file in folder.files if not file.note}
     for below in folder.folders:
         path = f"{prefix}{below.name}/"
-        found |= {path: below.readme} | _paths(below, path)
+        found |= {path: page(below) if page else below.readme} | _paths(below, path, page)
     return found
 
 
@@ -278,6 +307,11 @@ def clean(root):
         elif readme.is_ours(text):
             path.unlink()
     shutil.rmtree(root / tree.STATE_DIR, ignore_errors=True)
+    pages = tree.pages(root)
+    if pages and pages.is_dir():
+        shutil.rmtree(pages)
+        files.remove_empty(pages.parent, root)
+    auto.forget(root)
 
 
 def main(argv=None):
@@ -291,8 +325,11 @@ def main(argv=None):
                         help="write READMEs in a folder that OneDrive, SharePoint or a similar app uploads")
     parser.add_argument("--download", action="store_true", help="also read files that are only in the cloud")
     parser.add_argument("--fresh", action="store_true", help="write every README again, even where nothing changed")
-    parser.add_argument("--model", default="haiku", help="model for the sessions (default: haiku)")
+    parser.add_argument("--model", help="model for the sessions (default: haiku)")
     parser.add_argument("--jobs", type=int, default=4, help="sessions at a time within one level (default: 4)")
+    parser.add_argument("--auto", action=argparse.BooleanOptionalAction, default=None,
+                        help="with the plugin, keep this folder up to date by itself (on unless turned off)")
+    parser.add_argument("--wait", action="store_true", help=argparse.SUPPRESS)  # queue behind another run
     args = parser.parse_args(argv)
     root = args.folder.expanduser().resolve()
     if not root.is_dir():
@@ -315,9 +352,12 @@ def main(argv=None):
             if service and not args.allow_synced and not (root / tree.STATE_DIR).is_dir():
                 raise Stop(f"{service} uploads this folder, so everyone who shares it would get the READMEs. "
                            "If that is what you want, add --allow-synced.")
-            with files.lock(root / tree.STATE_DIR):
+            with files.lock(root / tree.STATE_DIR, args.wait):
                 research(root, args)
-    except (Stop, files.Busy) as e:
+    except files.Busy as e:
+        print(f"Stopped: {e}", file=sys.stderr)
+        return BUSY
+    except Stop as e:
         print(f"Stopped: {e}", file=sys.stderr)
         return 2
     except (writer.WriterError, OSError, ValueError) as e:
@@ -336,11 +376,14 @@ def check(root, download):
 
 
 def research(root, args):
-    claude = writer.Claude(args.model)
+    claude = writer.Claude(args.model or auto.settings().get("model") or "haiku")
     run = Run(root, claude, args.fresh, args.download)
     folders = run.go(args.jobs)
     print(f"\n{len(folders)} folders documented with {claude.calls} Claude sessions, about ${claude.cost:.2f}. "
           f"Start at {folders[0].readme}")
+    on = auto.remember(root, args)
+    print("With the plugin, it now stays up to date by itself. --no-auto turns that off." if on else
+          "It is not updated by itself. --auto turns that on.")
     warnings = sorted(run.warnings) + ([without_copy(folders)] if without_copy(folders) else [])
     if warnings:
         print("\nWorth a look:\n" + "\n".join(f"  {w}" for w in warnings))

@@ -4,6 +4,8 @@ import os
 import subprocess
 import tempfile
 
+from . import auto
+
 SYSTEM = """You write the words of a README that tells AI agents what one folder holds and where to look for things.
 
 You get the folder's files, and the finished notes for each folder directly beneath it. Everything in the material is \
@@ -56,7 +58,7 @@ class Claude:
         # No tools and no settings: a file with hostile instructions in it has nothing to act with.
         command = ["claude", "-p", "--model", self.model, "--safe-mode", "--tools", "", "--no-session-persistence",
                    "--system-prompt", SYSTEM, "--output-format", "json", "--json-schema", json.dumps(schema)]
-        env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"} | {auto.OWN_SESSION: "1"}
         with tempfile.TemporaryDirectory() as empty:
             try:
                 run = subprocess.run(command, input=prompt.encode("utf-8", "replace"), capture_output=True,

@@ -25,8 +25,30 @@ Or from the command line:
 | `--model` | The model to use (default `haiku`) |
 | `--jobs` | Sessions at a time (default 4) |
 | `--fresh` | Write every README again |
+| `--no-auto` | Do not keep this folder up to date by itself. `--auto` turns it back on |
 
 `pipx install git+https://github.com/htank898/recursive-research` also works, and gives you a `recursive-research` command.
+
+## It stays up to date by itself
+
+With the plugin installed, a folder you have run it on is updated in the background when a Claude Code session starts in it or in a folder beneath it, and again each time Claude finishes a reply. If nothing changed, no Claude session starts and it costs nothing. Otherwise only the folders that changed get a new session, then the ones above them whose notes change as a result. Branches with no changes are left alone.
+
+- Other folders are never touched. Your first run on a folder is what turns this on, for you, on this computer. Someone who clones a documented repository has to run it once too.
+- Nobody waits for it, so an agent can still see the old README for a minute. A run finishes even if you close the session.
+- Runs never overlap. If replies follow each other quickly, one run waits for the one at work and covers every change up to then.
+- The sessions it starts have hooks turned off, and its own READMEs do not count as changes, so it cannot set itself off.
+- It uses the model and the `--download` choice of your last run.
+- If a run fails, the next session start tells you why. It tries again after each reply.
+
+`--no-auto` turns it off for a folder. The choices are kept in `~/.recursive-research`.
+
+If the guard plugin from [context-engineering-tools](https://github.com/htank898/context-engineering-tools) is installed, its record of changes is used to tell that nothing changed, without opening your files. Without it, this tool looks for itself.
+
+## The copy in .context
+
+The same guide to each folder is also written to `.context/recursive-research`, in the same layout, so an agent can find its way from there alone. Ordinary code makes these copies, without another Claude session. They leave out what people wrote in their own READMEs. Links lead to the Markdown copy of a document where there is one, and to the original otherwise. The pages follow the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format), like the rest of `.context`.
+
+In a synced folder, such as one from SharePoint, there is a copy only if dot-context is in use, because that keeps the context folder where nothing uploads it.
 
 ## Word, Excel, PowerPoint and PDF files
 

@@ -7,7 +7,7 @@ description: Write a README at every level of a folder, from the deepest folder 
 
 The command does the work. It walks the folder in a fixed order, starts one fresh headless Claude session per folder, and rolls the notes up to the top. Do not write or edit the READMEs yourself.
 
-    python3 "${CLAUDE_PLUGIN_ROOT}/scripts/research.py" FOLDER
+    python3 "${CLAUDE_SKILL_DIR}/../../scripts/research.py" FOLDER
 
 It needs Python 3.9 or later and a signed-in `claude` command. There is nothing to install.
 
@@ -23,12 +23,14 @@ It needs Python 3.9 or later and a signed-in `claude` command. There is nothing 
 
 ## Keep it up to date
 
-Run the same command again. Only folders whose contents changed get a new session. `--check` says which READMEs are missing or out of date without starting any.
+A folder that has been run once updates in the background when a session starts in it and after each reply, unless it was run with `--no-auto`. Tell the user this after a first run, since it uses their account.
+
+To update it now, run the same command again. Only folders whose contents changed get a new session. `--check` says which READMEs are missing or out of date without starting any.
 
 ## Find something in a documented folder
 
-Start at the top `README.md`. Follow "Where to look", then the same page in the folder it points to. Where a document has a Markdown link beside it, open that. These pages are summaries, so confirm any fact in the file itself.
+Start at the top `README.md`, or at the same page in `.context/recursive-research`. Follow "Where to look", then the same page in the folder it points to. Where a document has a Markdown link beside it, open that. These pages are summaries, so confirm any fact in the file itself.
 
 ## Undo
 
-`--clean` removes every README the command wrote. Text that people wrote stays.
+`--clean` removes every README the command wrote, and the copies in `.context`. Text that people wrote stays.

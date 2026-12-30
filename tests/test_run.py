@@ -5,8 +5,10 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -21,7 +23,8 @@ import json, os, re, sys, pathlib
 log = pathlib.Path(os.environ["FAKE_LOG"])
 prompt = sys.stdin.read()
 with open(log, "a") as f:
-    f.write(json.dumps({"args": sys.argv[1:], "prompt": prompt, "cwd": os.listdir()}) + "\\n")
+    f.write(json.dumps({"args": sys.argv[1:], "prompt": prompt, "cwd": os.listdir(),
+                        "own": os.environ.get("RECURSIVE_RESEARCH_SESSION")}) + "\\n")
 mode = os.environ.get("FAKE_MODE", "")
 if mode == "down":
     print(json.dumps({"is_error": True, "result": "Not signed in"})); sys.exit(1)
@@ -77,7 +80,8 @@ class Base(unittest.TestCase):
         return (self.root / path).read_text(encoding="utf-8")
 
     def snapshot(self):
-        return {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        return {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob("*")
+                if p.is_file() and p.name != "waiting"}
 
 
 class RunTest(Base):
@@ -261,7 +265,6 @@ class RunTest(Base):
         self.assertEqual(self.calls, [])
 
     def test_git_and_own_ignore_rules(self):
-        import subprocess
         subprocess.run(["git", "init", "-q", self.root], check=True)
         (self.root / ".gitignore").write_text("/shops/\n")
         (self.root / ".recursive-researchignore").write_text("# mine\n*.csv\n")
@@ -287,6 +290,180 @@ class RunTest(Base):
         self.assertIn("api_credentials.key", self.out)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.calls, [])
+
+
+class HookTest(Base):
+    def start(self, cwd=None, event="SessionStart", **env):
+        """Fire a hook as Claude Code would, and wait for the background run."""
+        self.log.write_text("")
+        script = Path(__file__).parent.parent / "scripts/hook.py"
+        hook = subprocess.run([sys.executable, script], text=True,
+                              input=json.dumps({"cwd": str(cwd or self.root), "hook_event_name": event}), capture_output=True, env={**os.environ, **env}, check=True)
+        while subprocess.run(["pgrep", "-f", f"hook.py {self.root.parent}"], capture_output=True).stdout:
+            time.sleep(0.05)
+        self.calls = [json.loads(line) for line in self.log.read_text().splitlines()]
+        return hook.stdout
+
+    def change(self, text):
+        (self.root / "suppliers/flour.csv").write_text(text)
+
+    def test_only_what_changed_in_a_folder_that_was_run_before(self):
+        before = self.snapshot()
+        self.start()
+        self.assertEqual((self.calls, self.snapshot()), ([], before), "nobody chose this folder")
+        self.run_it()
+        before = self.snapshot()
+        self.assertEqual(self.start(), "")
+        self.assertEqual((self.calls, self.snapshot()), ([], before), "nothing changed")
+        self.change("mill\nNew Mill\n")
+        self.start(self.root / "shops/maplewood")
+        self.assertEqual(self.asked(), ["suppliers"])
+        self.assertEqual(self.calls[0]["own"], "1")
+        self.assertEqual(self.run_it("--check"), 0, self.out)
+
+    def test_own_sessions_never_start_a_run(self):
+        self.run_it()
+        self.change("mill\nNew Mill\n")
+        self.start(RECURSIVE_RESEARCH_SESSION="1")
+        self.assertEqual(self.calls, [])
+
+    def test_turning_it_off_and_on(self):
+        self.run_it("--no-auto")
+        self.run_it()
+        self.change("a\n")
+        self.start()
+        self.assertEqual(self.calls, [], "a later run does not turn it back on")
+        self.run_it("--auto", "--model", "sonnet")
+        self.change("b\n")
+        self.start()
+        self.assertIn("sonnet", self.calls[0]["args"])
+        self.run_it("--clean")
+        self.assertEqual(list((self.home / ".recursive-research").iterdir()), [])
+
+    def test_no_full_run_without_the_saved_answers(self):
+        self.run_it()
+        shutil.rmtree(self.root / ".recursive-research")
+        self.start()
+        self.assertEqual(self.calls, [])
+
+    def test_a_failure_is_shown_at_the_next_start(self):
+        self.run_it()
+        self.change("a\n")
+        self.assertEqual(self.start(FAKE_MODE="down"), "")
+        self.assertEqual(self.start(event="Stop", FAKE_MODE="down"), "", "said once per session, not after each reply")
+        self.assertIn("Not signed in", json.loads(self.start())["systemMessage"])
+        self.assertEqual(self.asked(), ["suppliers"], "it tried again")
+        self.assertEqual(self.start(), "")
+
+    def test_a_run_waits_for_the_one_before_it_and_only_one_waits(self):
+        self.run_it()
+        self.change("a\n")
+        self.log.write_text("")
+        script, event = Path(__file__).parent.parent / "scripts/hook.py", {"cwd": str(self.root), "hook_event_name": "Stop"}
+        with files.lock(self.root / ".recursive-research"):
+            for _ in range(3):
+                subprocess.run([sys.executable, script], input=json.dumps(event), text=True, check=True)
+            time.sleep(1.5)
+            waiting = subprocess.run(["pgrep", "-fc", f"hook.py {self.root.parent}"], capture_output=True, text=True).stdout
+            self.assertEqual((waiting.strip(), self.log.read_text()), ("1", ""))
+            self.change("b\n")
+        while "suppliers" not in self.log.read_text():
+            time.sleep(0.05)
+        self.assertEqual(self.start(event="Stop"), "", "the others are no failure")
+        self.assertEqual(self.calls, [], "the one that waited saw the last change")
+
+    def guard(self, revision, record="one"):
+        """The record that the guard plugin would write."""
+        import hashlib
+        name = hashlib.sha256(str(self.root).encode()).hexdigest()[:16]
+        sample.text(self.home / f".claude/guard/projects/{name}.json", json.dumps(
+            {"version": 1, "project": str(self.root), "id": record, "updated": time.time() + 5, "revision": revision}))
+
+    def test_guards_record_saves_looking_again(self):
+        self.run_it()
+        self.guard(1)
+        self.start()
+        self.change("a\n")  # guard would raise the revision, so this shows that nothing was looked at
+        self.start(event="Stop")
+        self.assertEqual(self.calls, [])
+        self.guard(2)
+        self.start(event="Stop", FAKE_MODE="down")
+        self.start(event="Stop")
+        self.assertEqual(self.asked(), ["suppliers"], "a failed run does not count as handled")
+        self.change("b\n")
+        self.guard(2, "started over")
+        self.start(event="Stop")
+        self.assertEqual(self.asked(), ["suppliers"])
+
+    def test_settings_from_the_bundle(self):
+        self.run_it()
+        self.change("a\n")
+        self.start(CONTEXT_ENGINE_SETTINGS='{"auto": false}')
+        self.assertEqual(self.calls, [])
+        self.start(CONTEXT_ENGINE_SETTINGS='{"model": "sonnet"}')
+        self.assertIn("sonnet", self.calls[0]["args"])
+        self.run_it("--model", "opus")
+        self.change("b\n")
+        self.start(CONTEXT_ENGINE_SETTINGS='{"model": "sonnet"}')
+        self.assertIn("opus", self.calls[0]["args"], "what a person asked for on this folder comes first")
+
+    def test_waits_for_the_copy_of_a_new_document(self):
+        self.run_it()
+        path = "shops/maplewood/lease/Lease draft 2.docx"
+        (self.root / path).write_text("new version")
+        later = f"import sys, time; sys.path.insert(0, {str(Path(__file__).parent)!r}); import sample, pathlib; time.sleep(1.5); " \
+                f"sample.DOCUMENTS[{path!r}] = 'Pets are allowed.'; sample.copies(pathlib.Path({str(self.root)!r}))"
+        engine = subprocess.Popen([sys.executable, "-c", later])
+        self.start(event="Stop")
+        engine.wait()
+        self.assertEqual(self.asked(), ["lease"])
+        self.assertIn("Pets are allowed", self.calls[0]["prompt"])
+
+
+class PagesTest(Base):
+    def test_every_readme_has_a_copy_in_context_with_links_that_work(self):
+        from urllib.parse import unquote
+        self.run_it()
+        pages = self.root / ".context/recursive-research"
+        made = {p.parent.relative_to(pages) for p in pages.rglob("*.md")}
+        self.assertEqual(made, {p.parent.relative_to(self.root) for p in self.root.rglob("README.md")
+                                if ".context" not in p.parts})
+        checked = 0
+        for page in pages.rglob("*.md"):
+            self.assertRegex(page.read_text(), r'\A---\ntype: "Folder Guide"\ntitle: ".+"\ndescription: "Holds .+"\n---\n')
+            for target in re.findall(r"\]\(([^)]+)\)", page.read_text()):
+                self.assertTrue((page.parent / unquote(target)).exists(), f"{page}: {target}")
+                checked += 1
+        self.assertGreater(checked, 25)
+        top = (pages / "README.md").read_text()
+        self.assertIn("(shops/README.md)", top, "folders lead to the next page in .context")
+        self.assertNotIn("Ask Tom", (pages / "suppliers/README.md").read_text())
+
+    def test_pages_follow_the_folders_and_clean_removes_them(self):
+        shutil.rmtree(self.root / ".context")
+        before = self.snapshot()
+        self.run_it()
+        page = self.root / ".context/recursive-research/shops/maplewood/lease/README.md"
+        self.assertTrue(page.is_file(), "also without dot-context")
+        page.write_text("edited")
+        self.assertEqual(self.run_it("--check"), 1)
+        self.run_it()
+        self.assertEqual(self.calls, [])
+        self.assertIn("Holds lease", page.read_text())
+        shutil.rmtree(self.root / "shops/maplewood/lease")
+        self.run_it()
+        self.assertFalse(page.parent.exists())
+        self.assertEqual(self.run_it("--check"), 0, self.out)
+        self.run_it("--clean")
+        before = {k: v for k, v in before.items() if "lease" not in k}
+        self.assertEqual(self.snapshot(), before)
+
+    def test_nothing_goes_through_a_link(self):
+        outside = self.root.parent / "outside"
+        shutil.move(self.root / ".context", outside)
+        (self.root / ".context").symlink_to(outside)
+        self.assertEqual(self.run_it(), 0, self.out)
+        self.assertFalse((outside / "recursive-research").exists())
 
 
 if __name__ == "__main__":

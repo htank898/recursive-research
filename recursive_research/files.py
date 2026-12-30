@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import os
 import tempfile
+import time
 
 
 def digest(data):
@@ -45,20 +46,35 @@ class Busy(Exception):
 
 
 @contextlib.contextmanager
-def lock(folder):
-    """Keep two runs from writing the same state. The system lets go of it if the run dies."""
+def lock(folder, wait=False):
+    """Keep two runs from writing the same state. The system lets go of it if the run dies.
+
+    With wait, one run may queue behind the one at work. Any more are not needed: the one that waits has not looked at
+    the folder yet, so it will see every change made until now."""
     folder.mkdir(parents=True, exist_ok=True)
-    try:
-        import fcntl
-    except ImportError:  # Windows
-        yield
-        return
     with open(folder / "lock", "w") as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise Busy("another run is working on this folder.") from None
+        if wait:
+            with open(folder / "waiting", "w") as queue:
+                if not _grab(queue):
+                    raise Busy("another run is already waiting for this folder.")
+                while not _grab(f):
+                    time.sleep(0.2)
+        elif not _grab(f):
+            raise Busy("another run is working on this folder.")
         yield
+
+
+def _grab(f):
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
 
 
 def read_text(path, limit=-1):
@@ -67,3 +83,10 @@ def read_text(path, limit=-1):
         data = f.read(limit)
     encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
     return data.decode(encoding, "replace")
+
+
+def remove_empty(folder, top):
+    """Remove this folder if it is empty, then the ones above it, up to top."""
+    while folder != top and folder.is_dir() and not any(folder.iterdir()):
+        folder.rmdir()
+        folder = folder.parent

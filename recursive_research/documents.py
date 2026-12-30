@@ -18,8 +18,9 @@ class Context:
     def __init__(self, root, out):
         self.root, self.out = root, out
         self.near = out.parent == root  # otherwise it is in someone's home folder, where a README must not link
-        cache = out / STATE_DIR / "cache.json"
-        self.seen = json.loads(files.read(cache)).get("seen", {}) if cache.is_file() else {}
+        self.cache = out / STATE_DIR / "cache.json"
+        state = json.loads(files.read(self.cache)) if self.cache.is_file() else {}
+        self.seen, self.unreadable = state.get("seen", {}), state.get("unreadable", {})
 
     def copy(self, path, cloud):
         """The copy of this document, or None if there is none that matches what the document says now."""

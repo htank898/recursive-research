@@ -34,6 +34,7 @@ def copies(root, context=None):
     """Copies in the format of dot-context 0.1, whose own tests keep it from changing."""
     context = context or root / ".context"
     (context / ".dot-context").mkdir(parents=True, exist_ok=True)
+    text(context / ".dot-context/cache.json", '{"seen": {}, "unreadable": {"suppliers/scan.pdf": "Not read."}}')
     for path, content in DOCUMENTS.items():
         digest = hashlib.sha256((root / path).read_bytes()).hexdigest()
         text(context / f"{path}.md", f"---\ntype: Document\ntitle: x\n---\n<!-- dot-context copy v=2 source={digest} body=0 -->\n"
