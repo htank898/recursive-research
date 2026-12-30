@@ -1,6 +1,7 @@
 """Bring a folder's READMEs up to date by itself: when a Claude Code session starts in it, and after each reply.
 
-Only for folders that the command has been run on, on this computer. Each has a small file in ~/.recursive-research."""
+Only for folders that the command has been run on, on this computer. Each has a small file in ~/.recursive-research.
+With the "start" setting, the first run in a project starts by itself too."""
 import contextlib
 import hashlib
 import io
@@ -11,16 +12,18 @@ import sys
 import time
 from pathlib import Path
 
-from . import documents, files, tree
+from . import documents, files, synced, tree
 
 OWN_SESSION = "RECURSIVE_RESEARCH_SESSION"  # set in the sessions this tool starts, so that they never start a run
 COPY_SECONDS = 90  # how long to wait for dot-context to convert a new document
 GUARD_SECONDS = 5  # how long to wait for guard to finish looking
+MAX_FIRST = 1000  # with more files or folders than this, the first run is always for a person to start
+TELL_FROM = 10  # with fewer documents, there is no need to say that they could be described
 BUNDLE_SECONDS = 120  # in the context-engine bundle guard looks first, and documents are converted before this starts
 
 
 def settings():
-    """This tool's section of the settings that the context-engine bundle passes on: "auto" and "model"."""
+    """This tool's section of the settings that the context-engine bundle passes on: "auto", "start" and "model"."""
     return json.loads(os.environ.get("CONTEXT_ENGINE_SETTINGS") or "{}")
 
 
@@ -48,6 +51,11 @@ def remember(root, args):
 
 def forget(root):
     _file(root).unlink(missing_ok=True)
+    _told(root).unlink(missing_ok=True)
+
+
+def _told(root):
+    return _file(root).with_suffix(".told")
 
 
 def hook(event):
@@ -61,14 +69,47 @@ def hook(event):
         if entry and entry["auto"] and (root / tree.STATE_DIR / "cache.json").is_file():
             break
     else:
+        if event["hook_event_name"] == "SessionStart":
+            first(here)
         return
+    start(root)
+    if entry["problem"] and event["hook_event_name"] == "SessionStart":
+        say(f"recursive-research could not update the READMEs in {root} last time, and is trying again. {entry['problem']}")
+
+
+def first(here):
+    """A project that was never described: start that if the settings say so, and otherwise say once that it is possible."""
+    root = Path(os.environ.get("CLAUDE_PROJECT_DIR") or here).resolve()
+    if root in (Path(root.anchor), Path.home()) or root in Path.home().parents or synced.sync_service(root):
+        return
+    entry, context = _load(root), documents.context(root)
+    if entry and not entry["auto"]:
+        return
+    if settings().get("start") is True:
+        if entry and entry["problem"]:
+            say(f"recursive-research could not describe {root} last time, and is trying again. {entry['problem']}")
+        elif not entry:
+            say(f"recursive-research is describing every folder in {root} for the first time, in the background. It writes a "
+                "README in each folder, sends text from the files to Claude and uses your account. To stop that, take "
+                '"start" out of context-engine.json.')
+            _save(root, {"folder": str(root), "auto": True, "model": None, "download": False, "problem": ""})
+        start(root)
+    elif not entry and context and context.root == root and len(context.seen) >= TELL_FROM and not _told(root).exists():
+        _told(root).parent.mkdir(exist_ok=True)
+        files.write(_told(root), "")
+        say(f"The files in {root} have copies in {context.out}, but nothing describes them yet or sorts them by topic. To have "
+            "that done, ask Claude to run recursive-research. It uses your account, so it does not start by itself.")
+
+
+def say(text):
+    print(json.dumps({"systemMessage": text}))
+
+
+def start(root):
     # Its own process group, so that it finishes even if the session is closed first.
     apart = {"creationflags": 0x208} if sys.platform == "win32" else {"start_new_session": True}
     subprocess.Popen([sys.executable, os.path.abspath(sys.argv[0]), str(root), str(time.time())], cwd=root,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **apart)
-    if entry["problem"] and event["hook_event_name"] == "SessionStart":
-        print(json.dumps({"systemMessage": f"recursive-research could not update the READMEs in {root} last time, "
-                                           f"and is trying again. {entry['problem']}"}))
 
 
 def run(root, started):
@@ -85,6 +126,10 @@ def run(root, started):
             if seen == entry.get("guard"):
                 return
         _wait_for_copies(root, started)
+        if not (root / tree.STATE_DIR / "cache.json").is_file():
+            folders = list(tree.walk(tree.scan(root)))
+            if max(len(folders), sum(not f.note for folder in folders for f in folder.files)) > MAX_FIRST:
+                raise ValueError(f"It has more than {MAX_FIRST} files or folders, so the first run is yours to start.")
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(out):
             code = cli.main(command)
     except Exception as e:

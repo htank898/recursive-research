@@ -1,7 +1,7 @@
 {
   "name": "recursive-research",
-  "version": "0.5.0",
-  "description": "Writes a README at every level of a folder, from the deepest folder up, so that agents can find their way",
+  "version": "0.6.0",
+  "description": "Writes a README at every level of a folder, from the deepest folder up, and sorts the files by topic with a glossary, so that agents can find their way",
   "author": {
     "name": "Harrison"
   },

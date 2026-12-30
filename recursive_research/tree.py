@@ -28,6 +28,8 @@ class File:
     kind: str  # text, document, secret, binary
     copy: Path | None = None  # the Markdown copy of a document
     link: Path | None = None  # what a README may link to for its contents
+    shown: Path | None = None  # what a page in .context links to for its contents: a copy, also of a text file
+    stamp: list = field(default_factory=list)  # its size and time when it was looked at
     note: str = ""  # why its contents were not read
     cloud: bool = False  # opening it would download it
 
@@ -57,6 +59,12 @@ def scan(root, download=False):
 
     Copies and READMEs from an earlier run that no longer belong are listed as the top folder's leftovers."""
     return _scan(root, "", 0, _patterns(root), download, documents.context(root))
+
+
+def shown(root, path):
+    """The copy in .context of a file that is not in the tree as one: the README that a person wrote."""
+    context = documents.context(root)
+    return context.shown(path) if context else None
 
 
 def pages(root):
@@ -114,7 +122,8 @@ def _scan(path, rel, depth, patterns, download, context):
 
 
 def _file(entry, path, download, context):
-    suffix = path.suffix.lower()
+    suffix, info = path.suffix.lower(), entry.stat(follow_symlinks=False)
+    stamp = [info.st_size, info.st_mtime_ns]
     cloud = _cloud_only(entry) and not download
     if any(fnmatch.fnmatch(path.name.lower(), p) for p in SECRET_FILES):
         kind = "secret"
@@ -125,8 +134,9 @@ def _file(entry, path, download, context):
     if kind == "document":
         copy = context.copy(path, cloud) if context else None
         note = "" if copy else CLOUD_NOTE if cloud else documents.NO_COPY
-        return File(path, kind, copy, copy if copy and context.near else None, note, cloud)
-    return File(path, kind, note=CLOUD_NOTE if cloud and kind == "binary" else NOTES.get(kind, ""), cloud=cloud)
+        return File(path, kind, copy, copy if copy and context.near else None, copy, stamp, note, cloud)
+    shown = context.shown(path) if context and kind == "text" else None
+    return File(path, kind, shown=shown, stamp=stamp, note=CLOUD_NOTE if cloud and kind == "binary" else NOTES.get(kind, ""), cloud=cloud)
 
 
 def _cloud_only(entry):

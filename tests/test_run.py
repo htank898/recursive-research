@@ -28,10 +28,33 @@ with open(log, "a") as f:
 mode = os.environ.get("FAKE_MODE", "")
 if mode == "down":
     print(json.dumps({"is_error": True, "result": "Not signed in"})); sys.exit(1)
+schema = sys.argv[-1]
+if '"topics"' in schema or '"entries"' in schema:
+    if '"topics"' in schema:
+        tags = re.findall(r"^- (\\S+) \\(\\d+\\):", prompt.split("\\n\\nFOLDERS")[0], re.M)
+        half = [t for t in tags if t != "bakery"]
+        answer = {"topics": [{"title": "The bakery", "description": "All of it.", "tags": ["bakery"]},
+                             {"title": "Money & leases", "description": "What it costs.", "tags": half}]}
+        if mode == "wrong" or (mode == "wrong once" and "YOUR LAST ANSWER" not in prompt):
+            answer["topics"][1]["tags"] = ["ghost-tag"]
+    else:
+        lines = re.findall(r"^(\\d+)\\. (.+?)(?: \\(also: (.+?)\\))?: (.+) \\[", prompt.split("\\n\\nYOUR LAST")[0], re.M)
+        groups, n = [], 0
+        for block in prompt.split("\\n\\nYOUR LAST")[0].split("\\n\\n")[1:]:
+            found = [l for l in block.splitlines() if re.match(r"\\d+\\. ", l)]
+            groups.append(list(range(n, n + len(found)))); n += len(found)
+        answer = {"entries": [{"term": lines[g[0]][1], "also": [lines[i][2] for i in g if lines[i][2]],
+                               "meaning": "Joined: " + lines[g[0]][3], "from": g} for g in groups]}
+        if mode == "wrong" or (mode == "wrong once" and "YOUR LAST ANSWER" not in prompt):
+            answer["entries"][0]["from"] = [99]
+    print(json.dumps({"is_error": False, "structured_output": answer, "total_cost_usd": 0.01})); sys.exit()
 files = prompt.split("FILES", 1)[1].split("\\n\\nOTHER FILES")[0].split("\\n\\nFOLDERS BENEATH")[0]
 names = re.findall(r"^=== (.+)$", files, re.M)
 paths = prompt.split("PATHS\\n\\n")[-1].split("\\n\\n")[0].splitlines()
-answer = {"files": [{"name": n, "description": "About " + n} for n in names]}
+answer = {"files": [{"name": n, "description": "About " + n, "tags": ["Bakery", n.split(".")[0].split()[0]],
+                     "terms": [{"term": t, "also": a, "meaning": m} for t, a, m in
+                               re.findall(r"TERM (.+?) / (.*?) / (.+)", files.split("=== " + n + "\\n")[1].split("\\n===")[0])]}
+                    for n in names]}
 if "one_line" in sys.argv[-1]:
     name = re.search("FOLDER: (.+)", prompt)[1]
     where = [{"need": "Need", "path": p} for p in paths]
@@ -74,7 +97,8 @@ class Base(unittest.TestCase):
         return code
 
     def asked(self):
-        return [re.search("FOLDER: (.+)", c["prompt"])[1] for c in self.calls]
+        found = [re.search("FOLDER: (.+)", c["prompt"]) for c in self.calls]
+        return [f[1] if f else "TERMS" if "EXPLANATIONS" in c["prompt"] else "TOPICS" for f, c in zip(found, self.calls)]
 
     def read(self, path):
         return (self.root / path).read_text(encoding="utf-8")
@@ -88,11 +112,12 @@ class RunTest(Base):
     def test_bottom_up_with_one_session_each(self):
         self.assertEqual(self.run_it(), 0, self.out)
         asked = self.asked()
-        self.assertEqual(sorted(asked), sorted(["Harbor Bakery", "shops", "suppliers", "maplewood", "lease", "permits"]))
+        self.assertEqual(sorted(asked), sorted(["Harbor Bakery", "shops", "suppliers", "maplewood", "lease", "permits", "TOPICS"]))
         for low, high in [("lease", "maplewood"), ("permits", "maplewood"), ("maplewood", "shops"),
                           ("shops", "Harbor Bakery"), ("suppliers", "Harbor Bakery")]:
             self.assertLess(asked.index(low), asked.index(high))
-        top = self.calls[-1]["prompt"]
+        self.assertEqual(asked[-1], "TOPICS")
+        top = self.calls[-2]["prompt"]
         self.assertIn("Holds shops", top)
         self.assertNotIn("3,400 dollars", top, "only the notes roll up, not the files")
         self.assertEqual(self.calls[0]["cwd"], [])
@@ -292,7 +317,7 @@ class RunTest(Base):
         self.assertEqual(self.calls, [])
 
 
-class HookTest(Base):
+class HookBase(Base):
     def start(self, cwd=None, event="SessionStart", **env):
         """Fire a hook as Claude Code would, and wait for the background run."""
         self.log.write_text("")
@@ -307,6 +332,8 @@ class HookTest(Base):
     def change(self, text):
         (self.root / "suppliers/flour.csv").write_text(text)
 
+
+class HookTest(HookBase):
     def test_only_what_changed_in_a_folder_that_was_run_before(self):
         before = self.snapshot()
         self.start()
@@ -425,11 +452,11 @@ class PagesTest(Base):
         from urllib.parse import unquote
         self.run_it()
         pages = self.root / ".context/recursive-research"
-        made = {p.parent.relative_to(pages) for p in pages.rglob("*.md")}
+        made = {p.parent.relative_to(pages) for p in pages.rglob("README.md")}
         self.assertEqual(made, {p.parent.relative_to(self.root) for p in self.root.rglob("README.md")
                                 if ".context" not in p.parts})
         checked = 0
-        for page in pages.rglob("*.md"):
+        for page in pages.rglob("README.md"):
             self.assertRegex(page.read_text(), r'\A---\ntype: "Folder Guide"\ntitle: ".+"\ndescription: "Holds .+"\n---\n')
             for target in re.findall(r"\]\(([^)]+)\)", page.read_text()):
                 self.assertTrue((page.parent / unquote(target)).exists(), f"{page}: {target}")
@@ -464,6 +491,170 @@ class PagesTest(Base):
         (self.root / ".context").symlink_to(outside)
         self.assertEqual(self.run_it(), 0, self.out)
         self.assertFalse((outside / "recursive-research").exists())
+
+
+class TopicsTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.pages = self.root / ".context/recursive-research"
+
+    def page(self, path):
+        return (self.pages / path).read_text(encoding="utf-8")
+
+    def write(self, path, content):
+        sample.text(self.root / path, content)
+
+    def check_links(self):
+        from urllib.parse import unquote
+        for page in self.pages.rglob("*.md"):
+            for target in re.findall(r"\]\(([^)]+)\)", page.read_text()):
+                self.assertTrue((page.parent / unquote(target)).exists(), f"{page}: {target}")
+
+    def test_topics_lead_to_every_file_with_that_tag(self):
+        sample.text(self.root / ".context/notes.txt.md", "---\ntype: x\n---\n<!-- dot-context copy v=2 source=0 body=0 -->\nx")
+        self.run_it()
+        index = self.page("topics/index.md")
+        self.assertIn("* [The bakery](the-bakery.md) - All of it. (8 files: bakery)", index)
+        self.assertIn("(money-leases.md)", index)
+        page = self.page("topics/the-bakery.md")
+        self.assertRegex(page, r'\A---\ntype: "Topic"\ntitle: "The bakery"\ndescription: "All of it."\ntags: \["bakery"\]\n---\n')
+        self.assertIn("* [shops/pitch.pptx](../../shops/pitch.pptx.md) - About pitch.pptx", page)
+        self.assertIn("* [notes.txt](../../notes.txt.md) - ", page, "text files have copies too")
+        self.assertIn("[Files by topic](topics/index.md)", self.page("README.md"))
+        self.assertIn("suppliers/README.md", page, "what a person wrote is a file like the others")
+        self.check_links()
+
+    def test_known_tags_need_no_session(self):
+        self.run_it()
+        self.write("suppliers/flour (2).csv", "mill\nOther\n")
+        self.run_it()
+        self.assertNotIn("TOPICS", self.asked())
+        self.assertRegex(self.page("topics/the-bakery.md"),
+                         r"flour\.csv\].* Also here, with the same name: \[\(2\)\]\(\S+flour%20%282%29\.csv\)\.")
+        self.assertIn("TAGS IN USE\n\nbakery", self.calls[0]["prompt"])
+        (self.root / "suppliers/flour (2).csv").unlink()
+        self.run_it()
+        self.assertNotIn("Also here", self.page("topics/the-bakery.md"))
+        self.write("suppliers/ovens.csv", "x")
+        self.assertEqual(self.run_it("--check"), 1)
+        self.run_it()
+        self.assertEqual(self.asked()[-1], "TOPICS", "there is a new tag")
+        self.assertIn("YOUR EARLIER ANSWER", self.calls[-1]["prompt"])
+        self.run_it()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.run_it("--check"), 0, self.out)
+
+    def test_glossary_joins_what_files_say_about_a_term(self):
+        self.write("suppliers/a.txt", "TERM BK / Bright Kitchens / Sells ovens")
+        self.write("shops/k.txt", "TERM BK / Bright Kitchens / An oven maker")
+        self.write("suppliers/b.txt", "TERM Bright Kitchens /  / Our oven supplier\nTERM Proofing /  / Letting dough rise")
+        self.write("suppliers/b (2).txt", "TERM Proofing /  / Letting the dough rise again\n")
+        self.run_it()
+        self.assertEqual(self.asked()[-2:], ["TOPICS", "TERMS"])
+        self.assertNotIn("Proofing", self.calls[-1]["prompt"], "only one file, in two versions, explains it")
+        page = self.page("glossary.md")
+        self.assertIn("* **BK** (also Bright Kitchens): Joined: An oven maker. From [shops/k.txt](", page)
+        self.assertIn("* **Bright Kitchens**: see BK.", page)
+        self.assertIn("* **Proofing**: Letting dough rise. From [suppliers/b.txt](", page)
+        self.assertIn("[Glossary](glossary.md)", self.page("README.md"))
+        self.check_links()
+        self.run_it()
+        self.assertEqual(self.calls, [])
+        self.write("suppliers/c.txt", "TERM Crumb /  / The inside of a loaf")
+        self.run_it()
+        self.assertNotIn("TERMS", self.asked())
+        (self.root / "shops/k.txt").unlink()
+        for name in "abc":
+            (self.root / f"suppliers/{name}.txt").unlink()
+        (self.root / "suppliers/b (2).txt").unlink()
+        self.run_it()
+        self.assertFalse((self.pages / "glossary.md").exists())
+        self.assertNotIn("Glossary", self.page("README.md"))
+
+    def test_a_long_glossary_gets_a_page_per_letter(self):
+        for n in range(40):
+            self.write(f"terms/f{n}.txt", "\n".join(f"TERM {c}{n} /  / Number {n}" for c in "abcde"))
+        self.run_it()
+        self.assertIn("* [A](glossary/a.md) - a0, a1", self.page("glossary.md"))
+        self.assertIn("**a7**: Number 7", self.page("glossary/a.md"))
+        self.check_links()
+
+    def test_wrong_answers_are_sent_back_or_left_out(self):
+        self.write("a.txt", "TERM BK / Bright Kitchens / Sells ovens")
+        self.write("b.txt", "TERM BK /  / Our oven supplier")
+        for name in ("0.txt", "c.txt", "d.txt", "e.txt"):  # the first of each folder is left out by the wrong answers
+            self.write(name, name)
+        self.run_it(mode="wrong once")
+        self.assertIn("Joined", self.page("glossary.md"))
+        self.assertTrue(any('"ghost-tag" is not one of the tags' in c["prompt"] for c in self.calls))
+        self.run_it("--fresh", mode="wrong")
+        self.assertNotIn("ghost", self.page("topics/index.md"))
+        self.assertIn("ghost-tag", self.out)
+        page = self.page("glossary.md")
+        self.assertEqual(page.count("**BK**"), 2, "both explanations are kept as they are")
+
+    def test_the_same_text_is_sent_once(self):
+        self.write("suppliers/flour (2).csv", self.read("suppliers/flour.csv"))
+        self.run_it()
+        self.assertEqual(json.dumps(self.calls).count("Stone & Co"), 1)
+        self.assertIn("The same text as flour.csv. About flour.csv", self.read("suppliers/README.md"))
+
+    def test_one_new_file_in_a_big_folder_is_described_alone(self):
+        for n in range(95):
+            self.write(f"archive/2019/log{n:02}.txt", f"entry {n}")
+        self.run_it()
+        self.write("archive/2019/log00a.txt", "a new one")
+        self.run_it()
+        self.assertEqual([c["prompt"].count("=== log") for c in self.calls if "=== log" in c["prompt"]], [1])
+
+    def test_a_small_project_gets_no_topics(self):
+        self.root = self.root / "shops/maplewood"
+        self.run_it()
+        self.assertNotIn("TOPICS", self.asked())
+
+    def test_notes_for_dot_context(self):
+        self.run_it()
+        notes = json.loads(self.page(".descriptions.json"))
+        info = (self.root / "suppliers/flour.csv").stat()
+        self.assertEqual(notes["files"]["suppliers/flour.csv"], {
+            "stamp": [info.st_size, info.st_mtime_ns], "description": "About flour.csv", "tags": ["bakery", "flour"]})
+        self.assertEqual(notes["topics"][0]["path"], "topics/the-bakery.md")
+        self.assertEqual(notes["folders"]["shops"], "Holds shops")
+
+
+class FirstRunTest(HookBase):
+    ON = {"CONTEXT_ENGINE_SETTINGS": '{"start": true}'}
+
+    def test_starts_by_itself_only_if_the_settings_say_so(self):
+        self.assertIn("uses your account", json.loads(self.start(**self.ON))["systemMessage"])
+        self.assertIn("Harbor Bakery", self.asked())
+        self.assertEqual(self.start(**self.ON), "")
+        self.assertEqual(self.calls, [])
+
+    def test_no_auto_and_too_big(self):
+        self.run_it("--no-auto")
+        shutil.rmtree(self.root / ".recursive-research")
+        self.assertEqual(self.start(**self.ON), "")
+        self.assertEqual(self.calls, [])
+        self.run_it("--clean")
+        for n in range(1001):
+            sample.text(self.root / f"many/{n}.txt", "x")
+        self.start(**self.ON)
+        self.assertEqual(self.calls, [])
+        self.assertIn("yours to start", json.loads(self.start(**self.ON))["systemMessage"])
+
+    def test_a_first_run_that_failed_is_tried_again(self):
+        self.start(**self.ON, FAKE_MODE="down")
+        self.assertIn("Not signed in", json.loads(self.start(**self.ON))["systemMessage"])
+        self.assertIn("Harbor Bakery", self.asked())
+
+    def test_says_once_that_documents_are_not_described(self):
+        self.assertEqual(self.start(), "", "only a few documents")
+        cache = self.root / ".context/.dot-context/cache.json"
+        cache.write_text(json.dumps({"seen": {str(n): [0, 0, ""] for n in range(12)}, "unreadable": {}}))
+        self.assertIn("ask Claude to run recursive-research", json.loads(self.start())["systemMessage"])
+        self.assertEqual(self.start(), "")
+        self.assertEqual(self.calls, [])
 
 
 if __name__ == "__main__":

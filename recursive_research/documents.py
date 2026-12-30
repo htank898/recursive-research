@@ -39,6 +39,17 @@ class Context:
                 return copy
         return None
 
+    def shown(self, path):
+        """The copy of a text file. It is not checked: what it says is read from the original, and it is only linked to."""
+        names = (path.name, path.name + ".md", path.name + ".md.md") if path.suffix == ".md" else (path.name + ".md", path.name + ".md.md")
+        for name in names:
+            copy = self.out / path.relative_to(self.root).parent / name
+            if copy.is_file() and not copy.is_symlink():
+                with open(copy, "rb") as f:
+                    if MARK.match(f.read(8192).decode("utf-8", "replace")):
+                        return copy
+        return None
+
 
 def context(root):
     """The context folder that covers this folder, if there is one."""
