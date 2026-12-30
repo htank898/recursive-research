@@ -546,13 +546,14 @@ class TopicsTest(Base):
 
     def test_glossary_joins_what_files_say_about_a_term(self):
         self.write("suppliers/a.txt", "TERM BK / Bright Kitchens / Sells ovens")
+        self.write("shops/k.txt", "TERM BK / Bright Kitchens / An oven maker")
         self.write("suppliers/b.txt", "TERM Bright Kitchens /  / Our oven supplier\nTERM Proofing /  / Letting dough rise")
         self.write("suppliers/b (2).txt", "TERM Proofing /  / Letting the dough rise again\n")
         self.run_it()
         self.assertEqual(self.asked()[-2:], ["TOPICS", "TERMS"])
         self.assertNotIn("Proofing", self.calls[-1]["prompt"], "only one file, in two versions, explains it")
         page = self.page("glossary.md")
-        self.assertIn("* **BK** (also Bright Kitchens): Joined: Sells ovens. From [suppliers/a.txt](", page)
+        self.assertIn("* **BK** (also Bright Kitchens): Joined: An oven maker. From [shops/k.txt](", page)
         self.assertIn("* **Bright Kitchens**: see BK.", page)
         self.assertIn("* **Proofing**: Letting dough rise. From [suppliers/b.txt](", page)
         self.assertIn("[Glossary](glossary.md)", self.page("README.md"))
@@ -562,6 +563,7 @@ class TopicsTest(Base):
         self.write("suppliers/c.txt", "TERM Crumb /  / The inside of a loaf")
         self.run_it()
         self.assertNotIn("TERMS", self.asked())
+        (self.root / "shops/k.txt").unlink()
         for name in "abc":
             (self.root / f"suppliers/{name}.txt").unlink()
         (self.root / "suppliers/b (2).txt").unlink()

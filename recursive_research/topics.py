@@ -291,10 +291,11 @@ def glossary_pages(place, terms):
 def _term(name, entry, where, page):
     if where is None:
         return f"* **{readme.plain(name)}**: see {readme.plain(entry['term'])}."
-    also = [readme.plain(a) for a in entry["also"] if a.casefold() != name.casefold()]
+    also = list({a.casefold(): readme.plain(a) for a in entry["also"] if a.casefold() != name.casefold()}.values())
     more = f" and {len(where) - MAX_LINKS} more" if len(where) > MAX_LINKS else ""
     meaning = readme.plain(entry["meaning"]).rstrip(".")
-    return (f"* **{readme.plain(name)}**{f' (also {chr(44).join(also)})'.replace(',', ', ') if also else ''}: {meaning}. "
+    others = f" (also {', '.join(also)})" if also else ""
+    return (f"* **{readme.plain(name)}**{others}: {meaning}. "
             f"From {', '.join(_link(e, page) for e in where[:MAX_LINKS])}{more}.")
 
 
