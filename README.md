@@ -30,7 +30,7 @@ Or from the command line:
 
 ## Word, Excel, PowerPoint and PDF files
 
-This tool reads text. For documents it reads the Markdown copies in a `.context` folder, which a separate plugin makes and keeps current: [dot-context](https://github.com/htank898/context-engineering-tools/tree/main/plugins/dot-context). Run that first, and each README describes the documents and links to both versions. Without a current copy, a document is listed as not read.
+This tool reads text. For documents it reads the Markdown copies in a `.context` folder, which a separate plugin makes and keeps current: [dot-context](https://github.com/htank898/context-engineering-tools/tree/main/hooks/dot-context). Run that first, and each README describes the documents and links to both versions. Without a current copy, a document is listed as not read.
 
 ## How it works
 
@@ -64,7 +64,7 @@ To skip more, put names or path patterns in `.recursive-researchignore` at the t
 
 ## Coming from version 0.3
 
-This tool no longer makes Markdown copies or a `.context` folder, and no longer needs uv. The next run removes the copies it once put beside your documents, except any you edited. An existing `.context` folder is taken over by [dot-context](https://github.com/htank898/context-engineering-tools/tree/main/plugins/dot-context).
+This tool no longer makes Markdown copies or a `.context` folder, and no longer needs uv. The next run removes the copies it once put beside your documents, except any you edited. An existing `.context` folder is taken over by [dot-context](https://github.com/htank898/context-engineering-tools/tree/main/hooks/dot-context).
 
 ## Test
 
